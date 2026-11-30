@@ -11297,6 +11297,15 @@ def migrate_student_sbrn(payload: dict = Body(...)):
     cur = conn.cursor()
 
     try:
+    
+        # Serialize SBRN migration against generic sync.
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(%s)",
+            (738291640,)
+        )    
+    
+    
+    
         # ----------------------------------------------------
         # 1. Create migration history table
         # ----------------------------------------------------
@@ -12472,6 +12481,81 @@ def universal_sync_upload(
     cur = conn.cursor()
 
     try:
+
+
+        # ==================================================
+        # SBRN MIGRATION PROTECTION
+        # Reject stale records after an SBRN migration.
+        # The same advisory lock must also be acquired by
+        # /students/migrate-sbrn.
+        # ==================================================
+
+        # Serialize generic sync against SBRN migrations.
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(%s)",
+            (738291640,)
+        )
+
+        incoming_old_sbrns = sorted({
+            str(row.get("sbrn")).strip()
+            for row in records
+            if isinstance(row, dict)
+            and row.get("sbrn") is not None
+            and str(row.get("sbrn")).strip()
+        })
+
+        if incoming_old_sbrns:
+
+            # Check whether the migration history table exists.
+            cur.execute("""
+                SELECT to_regclass(
+                    'public.student_sbrn_migrations'
+                )
+            """)
+
+            migration_table_exists = (
+                cur.fetchone()[0] is not None
+            )
+
+            if migration_table_exists:
+
+                cur.execute("""
+                    SELECT old_sbrn, new_sbrn
+                    FROM student_sbrn_migrations
+                    WHERE old_sbrn = ANY(%s)
+                """, (incoming_old_sbrns,))
+
+                stale_migrations = cur.fetchall()
+
+                if stale_migrations:
+
+                    stale_details = [
+                        {
+                            "old_sbrn": old_sbrn,
+                            "new_sbrn": new_sbrn
+                        }
+                        for old_sbrn, new_sbrn
+                        in stale_migrations
+                    ]
+
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "STALE_SBRN_RECORD",
+                            "message": (
+                                "Generic sync rejected because "
+                                "the incoming record contains an "
+                                "SBRN that has already been migrated."
+                            ),
+                            "migrations": stale_details,
+                            "action": (
+                                "Refresh the local record using "
+                                "the new SBRN before retrying sync."
+                            )
+                        }
+                    )
+
+
 
         # ==================================================
         # STUDENT STATUS PROTECTION
