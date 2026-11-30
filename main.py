@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 
 from database import connect_db, release_db, init_db_pool
-
+from psycopg2 import sql
 from models import LoginModel, AttendanceRequest
 from psycopg2.extras import execute_batch
 from fastapi import Query
@@ -11269,6 +11269,310 @@ def get_attendance(department: str, semester: str, month: int, year: int, subjec
     finally:
         release_db(conn)
 
+
+
+# ============================================================
+# STUDENT SBRN MIGRATION — CLOUD POSTGRESQL
+# ============================================================
+
+@app.post("/students/migrate-sbrn")
+def migrate_student_sbrn(payload: dict = Body(...)):
+
+    old_sbrn = str(payload.get("old_sbrn") or "").strip()
+    new_sbrn = str(payload.get("new_sbrn") or "").strip()
+
+    if not old_sbrn or not new_sbrn:
+        raise HTTPException(
+            status_code=400,
+            detail="Both old_sbrn and new_sbrn are required."
+        )
+
+    if old_sbrn == new_sbrn:
+        raise HTTPException(
+            status_code=400,
+            detail="Old and new SBRN are identical."
+        )
+
+    conn = connect_db()
+    cur = conn.cursor()
+
+    try:
+        # ----------------------------------------------------
+        # 1. Create migration history table
+        # ----------------------------------------------------
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS student_sbrn_migrations (
+                old_sbrn TEXT PRIMARY KEY,
+                new_sbrn TEXT NOT NULL UNIQUE,
+                migrated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+
+        # ----------------------------------------------------
+        # 2. Idempotency protection
+        # ----------------------------------------------------
+        cur.execute("""
+            SELECT new_sbrn
+            FROM student_sbrn_migrations
+            WHERE old_sbrn = %s
+        """, (old_sbrn,))
+
+        previous = cur.fetchone()
+
+        if previous:
+            if previous[0] == new_sbrn:
+                conn.commit()
+                return {
+                    "status": "already_migrated",
+                    "old_sbrn": old_sbrn,
+                    "new_sbrn": new_sbrn
+                }
+
+            raise HTTPException(
+                status_code=409,
+                detail="This old SBRN was already migrated to a different SBRN."
+            )
+
+        cur.execute("""
+            SELECT old_sbrn
+            FROM student_sbrn_migrations
+            WHERE new_sbrn = %s
+        """, (new_sbrn,))
+
+        if cur.fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail="This new SBRN is already used in migration history."
+            )
+
+        # ----------------------------------------------------
+        # 3. Confirm student records
+        # ----------------------------------------------------
+        cur.execute("""
+            SELECT 1 FROM students WHERE sbrn = %s
+        """, (old_sbrn,))
+
+        if not cur.fetchone():
+            raise HTTPException(
+                status_code=404,
+                detail="Old SBRN student record was not found in cloud."
+            )
+
+        cur.execute("""
+            SELECT 1 FROM students WHERE sbrn = %s
+        """, (new_sbrn,))
+
+        if cur.fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail="New SBRN already belongs to another student."
+            )
+
+        # ----------------------------------------------------
+        # 4. Discover every public table containing sbrn
+        # ----------------------------------------------------
+        cur.execute("""
+            SELECT table_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND LOWER(column_name) = 'sbrn'
+              AND table_name <> 'student_sbrn_migrations'
+            ORDER BY table_name
+        """)
+
+        tables = [row[0] for row in cur.fetchall()]
+
+        if "students" not in tables:
+            raise HTTPException(
+                status_code=500,
+                detail="Cloud students table was not discovered."
+            )
+
+        # ----------------------------------------------------
+        # 5. Lock tables to prevent concurrent write conflicts
+        # ----------------------------------------------------
+        for table in tables:
+            cur.execute(
+                sql.SQL(
+                    "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE"
+                ).format(
+                    sql.Identifier("public", table)
+                )
+            )
+
+        # ----------------------------------------------------
+        # 6. Preflight unique-index conflicts
+        # ----------------------------------------------------
+        conflicts = []
+
+        for table in tables:
+
+            cur.execute("""
+                SELECT
+                    idx.relname,
+                    BOOL_OR(i.indpred IS NOT NULL),
+                    BOOL_OR(i.indexprs IS NOT NULL),
+                    ARRAY_AGG(a.attname ORDER BY k.ord)
+                FROM pg_index i
+                JOIN pg_class tbl
+                    ON tbl.oid = i.indrelid
+                JOIN pg_namespace ns
+                    ON ns.oid = tbl.relnamespace
+                JOIN pg_class idx
+                    ON idx.oid = i.indexrelid
+                CROSS JOIN LATERAL
+                    unnest(i.indkey) WITH ORDINALITY
+                    AS k(attnum, ord)
+                LEFT JOIN pg_attribute a
+                    ON a.attrelid = tbl.oid
+                   AND a.attnum = k.attnum
+                WHERE ns.nspname = 'public'
+                  AND tbl.relname = %s
+                  AND i.indisunique
+                  AND k.ord <= i.indnkeyatts
+                GROUP BY idx.relname
+                HAVING BOOL_OR(a.attname = 'sbrn')
+            """, (table,))
+
+            indexes = cur.fetchall()
+
+            for index_name, is_partial, has_expression, columns in indexes:
+
+                # Do not silently ignore unusual unique indexes.
+                if is_partial or has_expression or not columns:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "message": "Unsupported unique index requires manual review.",
+                            "table": table,
+                            "index": index_name
+                        }
+                    )
+
+                if any(column is None for column in columns):
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "message": "Unique index contains an expression requiring manual review.",
+                            "table": table,
+                            "index": index_name
+                        }
+                    )
+
+                other_columns = [
+                    column for column in columns
+                    if column.lower() != "sbrn"
+                ]
+
+                # For a unique index on sbrn alone, the students
+                # target check above already detects the collision.
+                if not other_columns:
+                    continue
+
+                conditions = [
+                    sql.SQL("old.{} IS NOT DISTINCT FROM new.{}").format(
+                        sql.Identifier(column),
+                        sql.Identifier(column)
+                    )
+                    for column in other_columns
+                ]
+
+                query = sql.SQL("""
+                    SELECT 1
+                    FROM {} AS old
+                    JOIN {} AS new
+                      ON old.sbrn = %s
+                     AND new.sbrn = %s
+                     AND {}
+                    LIMIT 1
+                """).format(
+                    sql.Identifier("public", table),
+                    sql.Identifier("public", table),
+                    sql.SQL(" AND ").join(conditions)
+                )
+
+                cur.execute(query, (old_sbrn, new_sbrn))
+
+                if cur.fetchone():
+                    conflicts.append({
+                        "table": table,
+                        "index": index_name,
+                        "columns": columns
+                    })
+
+        if conflicts:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "Migration stopped. Unique-index conflicts found. No SBRN values were changed.",
+                    "conflicts": conflicts
+                }
+            )
+
+        # ----------------------------------------------------
+        # 7. Update all SBRN-bearing tables
+        #    Update students last.
+        # ----------------------------------------------------
+        ordered_tables = [
+            table for table in tables
+            if table != "students"
+        ]
+
+        ordered_tables.append("students")
+
+        updated_counts = {}
+
+        for table in ordered_tables:
+
+            cur.execute(
+                sql.SQL("""
+                    UPDATE {}
+                    SET sbrn = %s
+                    WHERE sbrn = %s
+                """).format(
+                    sql.Identifier("public", table)
+                ),
+                (new_sbrn, old_sbrn)
+            )
+
+            updated_counts[table] = cur.rowcount
+
+        # ----------------------------------------------------
+        # 8. Record completed migration
+        # ----------------------------------------------------
+        cur.execute("""
+            INSERT INTO student_sbrn_migrations
+                (old_sbrn, new_sbrn)
+            VALUES (%s, %s)
+        """, (old_sbrn, new_sbrn))
+
+        conn.commit()
+
+        return {
+            "status": "success",
+            "old_sbrn": old_sbrn,
+            "new_sbrn": new_sbrn,
+            "updated_tables": updated_counts
+        }
+
+    except HTTPException:
+        conn.rollback()
+        raise
+
+    except Exception as e:
+        conn.rollback()
+        print("Student SBRN cloud migration error:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Cloud SBRN migration failed. Transaction rolled back."
+        )
+
+    finally:
+        cur.close()
+        release_db(conn)
+
+
 @app.post("/sync/students")
 def sync_students(records: list = Body(...)):
 
@@ -11563,6 +11867,61 @@ def sync_students(records: list = Body(...)):
     cur = conn.cursor()
 
     try:
+
+
+        # ==================================================
+        # 🔒 PREVENT OLD SBRN FROM BEING UPLOADED
+        # AFTER AN SBRN MIGRATION
+        # ==================================================
+
+        cur.execute("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM information_schema.tables
+                WHERE table_schema = 'public'
+                  AND table_name = 'student_sbrn_migrations'
+            )
+        """)
+
+        migration_table_exists = cur.fetchone()[0]
+
+        if migration_table_exists:
+
+            cur.execute("""
+                SELECT old_sbrn
+                FROM student_sbrn_migrations
+            """)
+
+            migrated_old_sbrns = {
+                str(row[0]).strip()
+                for row in cur.fetchall()
+                if row[0] is not None
+            }
+
+            before_count = len(normalized)
+
+            normalized = [
+                r for r in normalized
+                if r["sbrn"] not in migrated_old_sbrns
+            ]
+
+            skipped_old = before_count - len(normalized)
+
+            if skipped_old:
+                print(
+                    f"🔒 Blocked {skipped_old} "
+                    f"records with migrated old SBRNs."
+                )
+
+        if not normalized:
+
+            release_db(conn)
+
+            return {
+                "status": "up_to_date",
+                "rows_processed": 0,
+                "message": "All records were blocked because their SBRNs have already been migrated."
+            }
 
         # ==================================================
         # EXISTING VERSIONS
@@ -11909,6 +12268,9 @@ def sync_students(records: list = Body(...)):
         "status": "success",
         "rows_processed": len(filtered)
     }
+
+
+
 # ======================================================
 # 🔥 INCREMENTAL STUDENT SYNC (CLOUD → DESKTOP SAFE)
 # ======================================================
